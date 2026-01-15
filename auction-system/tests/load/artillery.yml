@@ -1,0 +1,58 @@
+config:
+  target: 'http://localhost:3000'
+  phases:
+    - duration: 60
+      arrivalRate: 5
+      name: "Warm up"
+    - duration: 120
+      arrivalRate: 20
+      name: "Sustained load"
+    - duration: 60
+      arrivalRate: 50
+      name: "Peak load"
+
+scenarios:
+  - name: "Concurrent Bidding"
+    flow:
+      - post:
+          url: "/api/users"
+          json:
+            userId: "user-{{ $randomString() }}"
+            username: "User {{ $randomString() }}"
+            initialBalanceCents: 100000
+          capture:
+            - json: "$.data.userId"
+              as: "userId"
+      
+      - get:
+          url: "/api/auctions/{{ $processEnvironment.AUCTION_ID }}"
+          capture:
+            - json: "$.data.currentHighestBidCents"
+              as: "currentBid"
+      
+      - post:
+          url: "/api/auctions/{{ $processEnvironment.AUCTION_ID }}/bids"
+          headers:
+            Idempotency-Key: "{{ $randomString() }}"
+          json:
+            userId: "{{ userId }}"
+            amountCents: "{{ currentBid + 100 }}"
+          expect:
+            - statusCode: [201, 409, 402]
+
+  - name: "View Auctions"
+    weight: 2
+    flow:
+      - get:
+          url: "/api/auctions?status=active"
+          expect:
+            - statusCode: 200
+      
+      - think: 2
+
+  - name: "View Bid History"
+    flow:
+      - get:
+          url: "/api/auctions/{{ $processEnvironment.AUCTION_ID }}/bids"
+          expect:
+            - statusCode: 200
