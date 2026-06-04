@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"auction-system/auctionsvc/client"
@@ -19,6 +20,9 @@ type Service struct {
 	store *store.Store
 	users *client.UserClient
 	cfg   AdminConfig
+
+	mu   sync.RWMutex
+	subs map[chan *model.Event]bool
 }
 
 type AdminConfig struct {
@@ -40,7 +44,39 @@ type CreateAuctionPayload struct {
 }
 
 func New(s *store.Store, uc *client.UserClient, cfg AdminConfig) *Service {
-	return &Service{store: s, users: uc, cfg: cfg}
+	return &Service{
+		store: s,
+		users: uc,
+		cfg:   cfg,
+		subs:  make(map[chan *model.Event]bool),
+	}
+}
+
+func (s *Service) Subscribe() chan *model.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch := make(chan *model.Event, 10)
+	s.subs[ch] = true
+	return ch
+}
+
+func (s *Service) Unsubscribe(ch chan *model.Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.subs, ch)
+	close(ch)
+}
+
+func (s *Service) broadcastEvent(ev *model.Event) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for ch := range s.subs {
+		select {
+		case ch <- ev:
+		default:
+			// slow consumer, skip to prevent blocking
+		}
+	}
 }
 
 func (s *Service) CreateAuction(ctx context.Context, payload CreateAuctionPayload, actor *shared.UserContext) (*model.Auction, error) {
@@ -66,11 +102,13 @@ func (s *Service) CreateAuction(ctx context.Context, payload CreateAuctionPayloa
 	if err := s.store.CreateAuction(ctx, a); err != nil {
 		return nil, err
 	}
-	_ = s.store.AppendEvent(ctx, &model.Event{
+	ev := &model.Event{
 		Kind:      model.EventAuctionCreated,
 		AuctionID: a.ID,
 		Message:   fmt.Sprintf("Auction created: %s", a.Title),
-	})
+	}
+	_ = s.store.AppendEvent(ctx, ev)
+	s.broadcastEvent(ev)
 	return a, nil
 }
 
@@ -98,11 +136,13 @@ func (s *Service) StartAuction(ctx context.Context, id string) (*model.Auction, 
 	if err := s.store.SaveAuction(ctx, a); err != nil {
 		return nil, err
 	}
-	_ = s.store.AppendEvent(ctx, &model.Event{
+	ev := &model.Event{
 		Kind:      model.EventAuctionStarted,
 		AuctionID: a.ID,
 		Message:   "Auction started",
-	})
+	}
+	_ = s.store.AppendEvent(ctx, ev)
+	s.broadcastEvent(ev)
 	return a, nil
 }
 
@@ -170,12 +210,14 @@ func (s *Service) PlaceBid(ctx context.Context, auctionID string, user *shared.U
 	if err := s.store.SaveAuction(ctx, a); err != nil {
 		return nil, err
 	}
-	_ = s.store.AppendEvent(ctx, &model.Event{
+	ev := &model.Event{
 		Kind:      model.EventBidPlaced,
 		AuctionID: a.ID,
 		UserID:    ptrObj(user.ID),
 		Message:   fmt.Sprintf("Bid %d placed", amount),
-	})
+	}
+	_ = s.store.AppendEvent(ctx, ev)
+	s.broadcastEvent(ev)
 	return existing, nil
 }
 
@@ -267,11 +309,13 @@ func (s *Service) FinalizeRound(ctx context.Context, a *model.Auction) error {
 		if err := s.store.SaveAuction(txctx, fresh); err != nil {
 			return err
 		}
-		_ = s.store.AppendEvent(ctx, &model.Event{
+		ev := &model.Event{
 			Kind:      model.EventRoundClosed,
 			AuctionID: fresh.ID,
 			Message:   fmt.Sprintf("Round %d closed", fresh.CurrentRound),
-		})
+		}
+		_ = s.store.AppendEvent(ctx, ev)
+		s.broadcastEvent(ev)
 		return nil
 	})
 }

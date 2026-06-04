@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -45,6 +47,7 @@ func (s *Server) Router() http.Handler {
 		ar.Get("/{id}/events", s.handleEvents)
 	})
 	r.Get("/events", s.handleEvents)
+	r.Get("/events/stream", s.handleEventsStream)
 	return r
 }
 
@@ -165,6 +168,42 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shared.WriteJSON(w, http.StatusOK, evs)
+}
+
+func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	ch := s.svc.Subscribe()
+	defer s.svc.Unsubscribe(ch)
+
+	// Send initial confirmation pulse
+	fmt.Fprintf(w, "data: {\"message\": \"SSE connection established\"}\n\n")
+	flusher.Flush()
+
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			data, err := json.Marshal(ev)
+			if err == nil {
+				fmt.Fprintf(w, "data: %s\n\n", data)
+				flusher.Flush()
+			}
+		case <-r.Context().Done():
+			return
+		}
+	}
 }
 
 // Scheduler runs periodic duties.
